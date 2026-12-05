@@ -1,0 +1,1930 @@
+//! Lightroom's crop onto ours.
+//!
+//! Lightroom keeps a crop as two opposite corners of the cropped
+//! rectangle, shares of the file's width and height in the file's own
+//! way up (before its orientation tag or a turn in Lightroom), and the
+//! angle the rectangle is turned by: its sides run along (cos, sin) and
+//! (-sin, cos) from the corner at `CropLeft`, `CropTop`, down being
+//! positive. The export is that rectangle sampled out, then turned by
+//! Lightroom's orientation of the image.
+//!
+//! Ours is the other way about ([`greycard_edit::geometry`]): the picture is
+//! taken the way up its tag and the frame's turn say, turned by the
+//! edit's quarter turns, then by the fine angle about its center, and
+//! the crop is an upright rectangle of that leveled plane. So the
+//! mapping is a change of frame, done on points: the rectangle's
+//! corners taken from the file's way up to the way the picture is
+//! shown, then into the leveled plane through
+//! [`Geometry::to_plane`], where they stand upright.
+//!
+//! **The angle.** A side along (cos, sin) in the file is level once the
+//! picture is turned the other way by the same angle, which is our
+//! counter-clockwise turn, `angle = CropAngle`. The tag's quarter turns
+//! commute with it; a tag that mirrors the picture reverses it, so a
+//! mirrored frame takes `-CropAngle`.
+//!
+//! **The quarter turns.** Lightroom's orientation of an image starts at
+//! the file's tag and moves with its Rotate Left and Right. Where it
+//! differs from the tag by quarter turns, the edit takes those turns,
+//! so the plane stands the way Lightroom's export does. An orientation
+//! mirrored where the tag is not (Lightroom's Flip) has no quarter
+//! turn, and the crop is not carried.
+//!
+//! **A Transform.** A crop drawn over an Upright or the Transform
+//! sliders is a rectangle of the picture Lightroom had transformed
+//! first ([`super::transform`]), so its corners laid straight onto our
+//! plane frame something else. Such a crop is placed through the
+//! transform instead: each point of the rectangle is taken back through
+//! Lightroom's matrix to the file, and the turn, the tilts, and the
+//! crop are the ones whose plane puts those points nearest
+//! ([`place_through`]). A Transform with no crop sets the turn and the
+//! tilts, and the crop too where Lightroom's whole frame is one
+//! ([`place_transform`]).
+
+use std::collections::BTreeMap;
+
+use greycard_core::decode::Stance;
+use greycard_core::raw::Orientation;
+use greycard_edit::Edit;
+use greycard_edit::geometry::{self, Aspect, Geometry};
+
+use super::transform::{self, Matrix, Transform, Transformed};
+
+/// Lightroom's crop: two opposite corners of the cropped rectangle, as
+/// shares of the file's width and height before any turn, and the angle
+/// it is turned by, in degrees. The corner at `left`, `top` is the
+/// rectangle's own top left, and its sides run along the angle: the
+/// width along (cos, sin), the height along (-sin, cos), down being
+/// positive. Checked against the cropped sizes the catalog keeps beside
+/// the settings, to the pixel, at -0.24 and 1.1 degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub angle: f64,
+}
+
+/// The keys of Lightroom's crop that hold numbers.
+pub const KEYS: [&str; 5] = [
+    "CropLeft",
+    "CropTop",
+    "CropRight",
+    "CropBottom",
+    "CropAngle",
+];
+
+/// A crop key's number, none when it is not a finite one.
+fn finite(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Whether the settings say there is no crop (`HasCrop` false).
+fn says_none(words: &std::collections::BTreeMap<String, String>) -> bool {
+    words
+        .get("HasCrop")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+}
+
+impl Crop {
+    /// Whether the settings hold a crop that does not read: one of its
+    /// keys there and no finite number (`NaN`, `inf`, or no number at
+    /// all), with `HasCrop` not saying there is none. That is a file
+    /// written wrong, not an edge left at the file's own, and no
+    /// rectangle can be told from it.
+    pub fn unreadable(words: &std::collections::BTreeMap<String, String>) -> bool {
+        !says_none(words)
+            && KEYS
+                .iter()
+                .any(|k| words.get(*k).is_some_and(|v| finite(v).is_none()))
+    }
+
+    /// The crop the settings hold, none when they hold none: the
+    /// catalog writes the edges only when the frame is cropped, an
+    /// absent edge at the file's own. None too for a crop that does
+    /// not read ([`Self::unreadable`]), which a caller with a report
+    /// says.
+    pub fn of(words: &std::collections::BTreeMap<String, String>) -> Option<Crop> {
+        if Self::unreadable(words) {
+            return None;
+        }
+        let num = |k: &str| words.get(k).and_then(|v| finite(v));
+        let crop = Crop {
+            left: num("CropLeft").unwrap_or(0.0),
+            top: num("CropTop").unwrap_or(0.0),
+            right: num("CropRight").unwrap_or(1.0),
+            bottom: num("CropBottom").unwrap_or(1.0),
+            angle: num("CropAngle").unwrap_or(0.0),
+        };
+        let none = Crop {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+            angle: 0.0,
+        };
+        (!says_none(words) && crop != none && crop.right > crop.left && crop.bottom > crop.top)
+            .then_some(crop)
+    }
+
+    /// The angle in radians.
+    pub fn radians(&self) -> f64 {
+        self.angle.to_radians()
+    }
+
+    /// The cropped rectangle's width and height in pixels, for a file of
+    /// `w` by `h` before any turn: the diagonal between the corners taken
+    /// along the turned sides.
+    pub fn size(&self, w: f64, h: f64) -> (f64, f64) {
+        let (dx, dy) = ((self.right - self.left) * w, (self.bottom - self.top) * h);
+        let (s, c) = self.radians().sin_cos();
+        ((dx * c + dy * s).abs(), (-dx * s + dy * c).abs())
+    }
+
+    /// The rectangle's four corners in pixels of a file `w` by `h` in its
+    /// own way up, clockwise from its own top left.
+    pub fn corners(&self, w: f64, h: f64) -> [(f64, f64); 4] {
+        let (cw, ch) = self.size(w, h);
+        let (s, c) = self.radians().sin_cos();
+        let p0 = (self.left * w, self.top * h);
+        let p1 = (p0.0 + cw * c, p0.1 + cw * s);
+        let p3 = (p0.0 - ch * s, p0.1 + ch * c);
+        let p2 = (p1.0 - ch * s, p1.1 + ch * c);
+        [p0, p1, p2, p3]
+    }
+}
+
+/// What the crop is laid over: the frame as the catalog has it and as
+/// this build develops it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    /// The develop's size before its tag turns it (the decoder's
+    /// stance).
+    pub size: (f64, f64),
+    /// The catalog's size of the file before any turn
+    /// (`fileWidth`, `fileHeight`), in which its shares were taken;
+    /// none to take ours. The two differ by the few pixels of border
+    /// one raw converter keeps and the other does not, and the shares
+    /// are carried as shares of the frame.
+    pub catalog: Option<(f64, f64)>,
+    /// The file's orientation tag.
+    pub tag: Orientation,
+    /// The frame's own quarter turns clockwise over the tag (the
+    /// sidecar's `turn`).
+    pub turn: u8,
+    /// Lightroom's orientation of the image (`orientation`), none when
+    /// it does not say.
+    pub lightroom: Option<Orientation>,
+}
+
+/// Why a crop could not be carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotPlaced {
+    /// Lightroom's orientation mirrors the picture where the frame's
+    /// does not, or the other way: no quarter turn takes one to the
+    /// other.
+    Mirrored,
+    /// The frame has no size.
+    NoSize,
+    /// The crop lands nowhere a number can say: an edge so far out,
+    /// on a turned frame, that the arithmetic runs past the floats.
+    Unreadable,
+    /// Its Transform wants more turn or tilt than the sliders reach.
+    PastSliders,
+    /// Its Transform is no turn and tilts of ours, nearly enough: the
+    /// nearest lands a point farther off than
+    /// [`transform::MAX_MISS`] of the rectangle's side.
+    PoorFit,
+}
+
+/// A crop carried: the geometry's fields it sets, and whether it had to
+/// be drawn in to stay on the picture (its corners past the turned
+/// picture's edge by more than the geometry's own tolerance, as a crop
+/// Lightroom let run onto the blank corners of a turned frame is).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    pub turns: u8,
+    pub angle: f32,
+    pub crop: geometry::Crop,
+    pub aspect: Aspect,
+    pub portrait: bool,
+    pub drawn_in: bool,
+    /// The vertical and the horizontal tilt of a Transform the crop was
+    /// placed through, none for a crop with no Transform under it.
+    pub keystone: Option<(f32, f32)>,
+}
+
+impl Placed {
+    /// `g` with the crop laid on: its quarter turns, its angle, its crop
+    /// and the shape it keeps; the mirror as it was, and the keystone
+    /// too unless the crop came through a Transform, whose tilts it
+    /// then takes.
+    pub fn applied(&self, g: &Geometry) -> Geometry {
+        let (vertical, horizontal) = self.keystone.unwrap_or((g.vertical, g.horizontal));
+        Geometry {
+            turns: self.turns,
+            angle: self.angle,
+            vertical,
+            horizontal,
+            crop: Some(self.crop),
+            aspect: self.aspect,
+            portrait: self.portrait,
+            ..g.clone()
+        }
+    }
+}
+
+/// A Transform with no crop over it carried: the geometry's fields it
+/// sets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedTransform {
+    pub turns: u8,
+    pub angle: f32,
+    pub vertical: f32,
+    pub horizontal: f32,
+    /// Lightroom's whole frame as our crop, where it shows no blank
+    /// (a Scale past 100, say): the crop, its aspect and whether it
+    /// stands tall. None where it does, and the frame is ours to draw.
+    pub frame: Option<(geometry::Crop, Aspect, bool)>,
+}
+
+impl PlacedTransform {
+    /// `g` with the Transform laid on: its quarter turns, its angle
+    /// and its tilts, and Lightroom's frame where that is a crop of
+    /// ours; else the crop and its shape as they were.
+    pub fn applied(&self, g: &Geometry) -> Geometry {
+        let g = Geometry {
+            turns: self.turns,
+            angle: self.angle,
+            vertical: self.vertical,
+            horizontal: self.horizontal,
+            ..g.clone()
+        };
+        match self.frame {
+            Some((crop, aspect, portrait)) => Geometry {
+                crop: Some(crop),
+                aspect,
+                portrait,
+                ..g
+            },
+            None => g,
+        }
+    }
+}
+
+/// Lightroom's orientation code, as the catalog keeps it for each
+/// image: the shown picture's corners named A to D clockwise from its
+/// top left, and the two letters where the file's own top left and top
+/// right land in it. `AB` is the file as it is; `DA`, its top edge
+/// standing up the left side, is a quarter turn counter-clockwise
+/// (`Rotate270`), which every frame tagged 8 in the catalogs we hold
+/// has. The four with the letters the other way round are mirrored:
+/// `BA` across, `DC` up and down, `AD` and `CB` about a diagonal. None
+/// for anything else.
+pub fn orientation_of(code: &str) -> Option<Orientation> {
+    Some(match code.trim() {
+        "AB" => Orientation::Normal,
+        "BC" => Orientation::Rotate90,
+        "CD" => Orientation::Rotate180,
+        "DA" => Orientation::Rotate270,
+        "BA" => Orientation::FlipHorizontal,
+        "AD" => Orientation::Transpose,
+        "DC" => Orientation::FlipVertical,
+        "CB" => Orientation::Transverse,
+        _ => return None,
+    })
+}
+
+/// The edit's quarter turns, counter-clockwise, that stand a frame
+/// shown as `shown` (its tag and its own turn) the way Lightroom's
+/// orientation `lightroom` does; none when Lightroom's mirrors it where
+/// the frame's does not, or the other way, which no quarter turn
+/// undoes.
+pub fn turns_for(shown: Orientation, lightroom: Orientation) -> Result<u8, NotPlaced> {
+    let quarters = lightroom.turns_from(shown).ok_or(NotPlaced::Mirrored)?;
+    Ok((4 - quarters) % 4)
+}
+
+/// Whether an orientation lays the picture on its side.
+fn swaps(o: Orientation) -> bool {
+    matches!(
+        o,
+        Orientation::Transpose
+            | Orientation::Rotate90
+            | Orientation::Transverse
+            | Orientation::Rotate270
+    )
+}
+
+/// Whether an orientation mirrors the picture.
+pub fn mirrors(o: Orientation) -> bool {
+    matches!(
+        o,
+        Orientation::FlipHorizontal
+            | Orientation::FlipVertical
+            | Orientation::Transpose
+            | Orientation::Transverse
+    )
+}
+
+/// A point of a frame `w` by `h` in its own way up, where it stands once
+/// the frame is turned by `o`: the inverse of the develop's `orient`,
+/// on points rather than pixels.
+pub fn shown_point(o: Orientation, (x, y): (f64, f64), w: f64, h: f64) -> (f64, f64) {
+    match o {
+        Orientation::Normal => (x, y),
+        Orientation::FlipHorizontal => (w - x, y),
+        Orientation::Rotate180 => (w - x, h - y),
+        Orientation::FlipVertical => (x, h - y),
+        Orientation::Transpose => (y, x),
+        Orientation::Rotate90 => (h - y, x),
+        Orientation::Transverse => (h - y, w - x),
+        Orientation::Rotate270 => (y, w - x),
+    }
+}
+
+/// How a frame stands for a crop to be laid on it.
+struct Stand {
+    /// The develop's size before its tag turns it.
+    size: (f64, f64),
+    /// The size Lightroom's shares are of.
+    catalog: (f64, f64),
+    /// The way the picture is shown: its tag and the frame's own turn.
+    shown: Orientation,
+    /// The shown picture's size.
+    shown_size: (f64, f64),
+    /// The edit's quarter turns that stand it as Lightroom does.
+    turns: u8,
+}
+
+fn stand(frame: &Frame) -> Result<Stand, NotPlaced> {
+    let (w, h) = frame.size;
+    if w < 1.0 || h < 1.0 {
+        return Err(NotPlaced::NoSize);
+    }
+    // The shares are of the catalog's frame, its angle in its pixels;
+    // the corners scaled onto ours, which differ by a border at most.
+    let catalog = frame
+        .catalog
+        .filter(|s| s.0 >= 1.0 && s.1 >= 1.0)
+        .unwrap_or((w, h));
+    let shown = frame.tag.turned(i32::from(frame.turn % 4));
+    let shown_size = if swaps(shown) { (h, w) } else { (w, h) };
+    let wanted = frame.lightroom.unwrap_or(shown);
+    Ok(Stand {
+        size: (w, h),
+        catalog,
+        shown,
+        shown_size,
+        turns: turns_for(shown, wanted)?,
+    })
+}
+
+/// Lightroom's crop laid onto a frame as our geometry has it, with
+/// `constrained` for Lightroom's lock on the crop's shape
+/// (`CropConstrainAspectRatio`).
+pub fn place(crop: &Crop, constrained: bool, frame: &Frame) -> Result<Placed, NotPlaced> {
+    let Stand {
+        size: (w, h),
+        catalog: (cw, ch),
+        shown,
+        shown_size: (sw, sh),
+        turns,
+    } = stand(frame)?;
+    let (kx, ky) = (w / cw, h / ch);
+    let corners = crop.corners(cw, ch).map(|(x, y)| (x * kx, y * ky));
+    let angle = if mirrors(shown) {
+        -crop.angle
+    } else {
+        crop.angle
+    };
+    let g = Geometry {
+        turns,
+        angle: angle.clamp(
+            -f64::from(geometry::MAX_ANGLE),
+            f64::from(geometry::MAX_ANGLE),
+        ) as f32,
+        ..Geometry::default()
+    };
+    let (pw, ph) = g.plane_size(sw as f32, sh as f32);
+    let plane = corners.map(|p| {
+        let s = shown_point(shown, p, w, h);
+        g.to_plane((s.0 as f32, s.1 as f32), sw as f32, sh as f32)
+    });
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in plane {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    let mut c = geometry::Crop {
+        x: x0 / pw,
+        y: y0 / ph,
+        w: (x1 - x0) / pw,
+        h: (y1 - y0) / ph,
+    };
+    if g.angle == 0.0 {
+        // Unturned, an edge at the frame's own is exactly there.
+        let (r, b) = ((c.x + c.w).min(1.0), (c.y + c.h).min(1.0));
+        c.x = c.x.max(0.0);
+        c.y = c.y.max(0.0);
+        c.w = r - c.x;
+        c.h = b - c.y;
+    }
+    settle(&g, c, constrained, (sw as f32, sh as f32))
+}
+
+/// A crop found in the plane of `g` made the crop the edit takes: drawn
+/// in where it runs off the picture, and with the shape it keeps.
+fn settle(
+    g: &Geometry,
+    mut c: geometry::Crop,
+    constrained: bool,
+    (sw, sh): (f32, f32),
+) -> Result<Placed, NotPlaced> {
+    let (pw, ph) = g.plane_size(sw, sh);
+    let ratio = (c.w * pw) / (c.h * ph).max(1e-3);
+    let drawn_in = !g.fits(&c, sw, sh);
+    if drawn_in {
+        // Lightroom lets a turned crop's corners run onto the blank
+        // past the picture only when told not to hold it on the
+        // picture; ours never does, so it is drawn in about its center
+        // to the largest of its shape that stays on.
+        c = g.largest_fit(c.center(), ratio, sw, sh);
+    }
+    // The shape it keeps: the frame's own when Lightroom held that one,
+    // the crop's otherwise; free when Lightroom held none.
+    let own = pw / ph;
+    let (aspect, portrait) = if !constrained {
+        (Aspect::Free, false)
+    } else if ((ratio / own) - 1.0).abs() < 0.005 {
+        (Aspect::Original, false)
+    } else {
+        // Landscape, with `portrait` to turn it: one of the panel's
+        // when it is within half a percent of one, else its own to
+        // three places.
+        let wide = if ratio >= 1.0 { ratio } else { 1.0 / ratio };
+        let named = geometry::PRESETS.iter().find_map(|(_, a)| match *a {
+            Aspect::Ratio { w, h } if ((w / h) / wide - 1.0).abs() < 0.005 => Some(*a),
+            _ => None,
+        });
+        (
+            named.unwrap_or(Aspect::Ratio {
+                w: (wide * 1000.0).round() / 1000.0,
+                h: 1.0,
+            }),
+            ratio < 1.0,
+        )
+    };
+    // Every number the geometry takes, finite: one that is not writes
+    // a sidecar that does not read back.
+    let ratio_finite = match aspect {
+        Aspect::Ratio { w, h } => w.is_finite() && h.is_finite(),
+        _ => true,
+    };
+    if ![g.angle, c.x, c.y, c.w, c.h].iter().all(|v| v.is_finite()) || !ratio_finite {
+        return Err(NotPlaced::Unreadable);
+    }
+    Ok(Placed {
+        turns: g.turns,
+        angle: g.angle,
+        crop: c,
+        aspect,
+        portrait,
+        drawn_in,
+        keystone: None,
+    })
+}
+
+/// The turn and the tilts of ours nearest Lightroom's Transform
+/// `matrix` over `rect`, a rectangle of the picture it corrected, and
+/// the rectangle of that plane nearest `rect`: the geometry with no
+/// crop, the crop, and the shown picture's size.
+fn fit_through(
+    rect: &Crop,
+    frame: &Frame,
+    matrix: &Matrix,
+) -> Result<(Geometry, geometry::Crop, (f32, f32)), NotPlaced> {
+    let Stand {
+        size: (w, h),
+        catalog: (cw, ch),
+        shown,
+        shown_size: (sw, sh),
+        turns,
+    } = stand(frame)?;
+    let back = transform::inverse(matrix).ok_or(NotPlaced::Unreadable)?;
+    let quarters = Geometry {
+        turns,
+        ..Geometry::default()
+    };
+    let quarter = quarters.matrix().map(|row| row.map(f64::from));
+    // The file's two axes as the plane has them, the fine turn apart:
+    // through the way the picture is shown, then back through the
+    // quarter turns. Each is one of the plane's own, one way or the
+    // other.
+    let along = |axis: (f64, f64)| {
+        let o = shown_point(shown, (0.0, 0.0), w, h);
+        let p = shown_point(shown, axis, w, h);
+        let d = (p.0 - o.0, p.1 - o.1);
+        (
+            quarter[0][0] * d.0 + quarter[1][0] * d.1,
+            quarter[0][1] * d.0 + quarter[1][1] * d.1,
+        )
+    };
+    let (ax, ay) = (along((1.0, 0.0)), along((0.0, 1.0)));
+    // The rectangle's size in the catalog's pixels and in ours, which
+    // differ by a border at most.
+    let (rw, rh) = rect.size(cw, ch);
+    let ours = ((w / cw) * (h / ch)).sqrt();
+    let (fw, fh) = (rw * ours, rh * ours);
+    let size = ((ax.0 * fw + ay.0 * fh).abs(), (ax.1 * fw + ay.1 * fh).abs());
+    let (sin, cos) = rect.radians().sin_cos();
+    // Where a point of the plane's rectangle, about its center, should
+    // land on the shown picture, about its center: along the
+    // rectangle's own sides in Lightroom's corrected picture, back
+    // through the matrix to the file, and the way the file is shown.
+    let corrected = |p: (f64, f64)| {
+        let a = ((ax.0 * p.0 + ax.1 * p.1) / fw + 0.5) * rw;
+        let b = ((ay.0 * p.0 + ay.1 * p.1) / fh + 0.5) * rh;
+        (
+            rect.left * cw + a * cos - b * sin,
+            rect.top * ch + a * sin + b * cos,
+        )
+    };
+    let target = |p: (f64, f64)| {
+        let c = corrected(p);
+        let share = transform::through(&back, (c.0 / cw, c.1 / ch))?;
+        let at = shown_point(shown, (share.0 * w, share.1 * h), w, h);
+        Some((at.0 - sw / 2.0, at.1 - sh / 2.0))
+    };
+    // A transform with no perspective row tilts nothing, and neither
+    // does the fit.
+    let level = matrix[2][0] == 0.0 && matrix[2][1] == 0.0;
+    let fit = transform::fit(size, &quarter, level, target).ok_or(NotPlaced::PoorFit)?;
+    // The miss as one looking at Lightroom's picture sees it: each
+    // fitted point forward through the transform, against Lightroom's
+    // own, over the rectangle's longer side there. In the source it
+    // reads smaller where a strong tilt shrinks the picture.
+    let o = shown_point(shown, (0.0, 0.0), w, h);
+    let (ex, ey) = (
+        shown_point(shown, (1.0, 0.0), w, h),
+        shown_point(shown, (0.0, 1.0), w, h),
+    );
+    let (ex, ey) = ((ex.0 - o.0, ex.1 - o.1), (ey.0 - o.0, ey.1 - o.1));
+    let mut far = 0.0f64;
+    for q in transform::grid(size) {
+        let s = transform::landed(&fit, &quarter, q).ok_or(NotPlaced::PoorFit)?;
+        let d = (s.0 + sw / 2.0 - o.0, s.1 + sh / 2.0 - o.1);
+        let file = (d.0 * ex.0 + d.1 * ex.1, d.0 * ey.0 + d.1 * ey.1);
+        let share =
+            transform::through(matrix, (file.0 / w, file.1 / h)).ok_or(NotPlaced::PoorFit)?;
+        let want = corrected(q);
+        far = far.max((share.0 * cw - want.0).hypot(share.1 * ch - want.1));
+    }
+    if far.is_nan() || far > transform::MAX_MISS * rw.max(rh) {
+        return Err(NotPlaced::PoorFit);
+    }
+    let (pw, ph) = if turns % 2 == 1 { (sh, sw) } else { (sw, sh) };
+    // A turn or a tilt the fit leaves at the arithmetic's last digits
+    // is none: a ten-thousandth of a degree is a hundredth of a pixel
+    // across the largest frame.
+    let settled = |degrees: f64| if degrees.abs() < 1e-4 { 0.0 } else { degrees };
+    let vertical = settled((-fit.row[1] * ph / 2.0).atan().to_degrees());
+    let horizontal = settled((fit.row[0] * pw / 2.0).atan().to_degrees());
+    if fit.angle.abs() > f64::from(geometry::MAX_ANGLE)
+        || vertical.abs() > f64::from(geometry::MAX_TILT)
+        || horizontal.abs() > f64::from(geometry::MAX_TILT)
+    {
+        return Err(NotPlaced::PastSliders);
+    }
+    let (rect_w, rect_h) = (fit.scale * size.0, fit.scale * size.1);
+    let c = geometry::Crop {
+        x: ((pw / 2.0 + fit.center.0 - rect_w / 2.0) / pw) as f32,
+        y: ((ph / 2.0 + fit.center.1 - rect_h / 2.0) / ph) as f32,
+        w: (rect_w / pw) as f32,
+        h: (rect_h / ph) as f32,
+    };
+    let g = Geometry {
+        turns,
+        angle: settled(fit.angle) as f32,
+        vertical: vertical as f32,
+        horizontal: horizontal as f32,
+        ..Geometry::default()
+    };
+    Ok((g, c, (sw as f32, sh as f32)))
+}
+
+/// Lightroom's crop over its Transform `matrix` laid onto a frame as
+/// our geometry has it: [`place`], through the transform the crop was
+/// drawn over.
+pub fn place_through(
+    crop: &Crop,
+    constrained: bool,
+    frame: &Frame,
+    matrix: &Matrix,
+) -> Result<Placed, NotPlaced> {
+    let (g, c, shown_size) = fit_through(crop, frame, matrix)?;
+    let placed = settle(&g, c, constrained, shown_size)?;
+    Ok(Placed {
+        keystone: Some((g.vertical, g.horizontal)),
+        ..placed
+    })
+}
+
+/// Lightroom's Transform `matrix` with no crop over it laid onto a
+/// frame: the turn and the tilts nearest it over the whole corrected
+/// picture. Where that picture shows blank beside ours, as an Upright's
+/// does, the frame is ours to draw, the largest that stays on the
+/// picture; where it shows none (a Scale past 100, an offset under
+/// one), it is the frame Lightroom showed, and is carried as the crop.
+pub fn place_transform(frame: &Frame, matrix: &Matrix) -> Result<PlacedTransform, NotPlaced> {
+    let whole = Crop {
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 1.0,
+        angle: 0.0,
+    };
+    let (g, c, (sw, sh)) = fit_through(&whole, frame, matrix)?;
+    let frame = if g.fits(&c, sw, sh) {
+        let placed = settle(&g, c, true, (sw, sh))?;
+        Some((placed.crop, placed.aspect, placed.portrait))
+    } else {
+        None
+    };
+    Ok(PlacedTransform {
+        turns: g.turns,
+        angle: g.angle,
+        vertical: g.vertical,
+        horizontal: g.horizontal,
+        frame,
+    })
+}
+
+/// What became of Lightroom's crop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cropped {
+    /// The settings hold none.
+    None,
+    /// Carried, and whether drawn in to stay on the turned picture.
+    Carried { drawn_in: bool },
+    /// Not carried, and why.
+    Not(String),
+}
+
+/// The crop and the Transform `words` (the settings' keys as written)
+/// hold laid onto `edit`'s geometry, for the file that stands as
+/// `stance` says (none when it would not say), its frame turned `turn`
+/// quarters over its tag: placed in the frame as the decoder reads its
+/// size and its tag, against `catalog`, Lightroom's size of the file
+/// when it keeps one, and `lightroom`, its orientation of the image
+/// when it says; `focal35` is the focal length Lightroom has for the
+/// file as 35 mm film would have it ([`transform::focal_for`]), which
+/// its tilt sliders go by. A crop over a Transform is placed through
+/// it; where the Transform cannot be carried the crop is laid as if
+/// there were none, on a picture Lightroom had corrected and we have
+/// not.
+pub fn crop_and_transform_onto(
+    edit: &mut Edit,
+    stance: Option<&Stance>,
+    words: &BTreeMap<String, String>,
+    catalog: Option<(f64, f64)>,
+    lightroom: Option<Orientation>,
+    focal35: Option<f64>,
+    turn: u8,
+) -> (Cropped, Transformed) {
+    const UNREAD: &str = "its crop does not read";
+    const NO_SIZE: &str = "its file says no size";
+    let sized = stance.and_then(|s| Some((s, s.size?)));
+    // The size the sliders' shares are of, as [`stand`] takes it. A
+    // file with no size has nothing laid on it, and its Transform is
+    // only asked whether it is one, which any size answers.
+    let of = catalog
+        .filter(|s| s.0 >= 1.0 && s.1 >= 1.0)
+        .or(sized.map(|(_, (w, h))| (f64::from(w), f64::from(h))))
+        .unwrap_or((1.0, 1.0));
+    // The matrix to lay, or what became of a Transform that has none.
+    let matrix = match Transform::of(words, of, focal35) {
+        Transform::Matrix(m) => Ok(m),
+        Transform::None => Err(Transformed::None),
+        Transform::Not(why) => Err(Transformed::Not(why)),
+    };
+    // What became of the Transform where nothing is laid: not carried
+    // for `why` when it had a matrix.
+    let not_laid = |why: &str| match &matrix {
+        Ok(_) => Transformed::Not(why.into()),
+        Err(transformed) => transformed.clone(),
+    };
+    if Crop::unreadable(words) {
+        return (Cropped::Not(UNREAD.into()), not_laid(UNREAD));
+    }
+    let crop = Crop::of(words);
+    let constrained = words
+        .get("CropConstrainAspectRatio")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let Some((stance, (w, h))) = sized else {
+        let cropped = match crop {
+            Some(_) => Cropped::Not(NO_SIZE.into()),
+            None => Cropped::None,
+        };
+        return (cropped, not_laid(NO_SIZE));
+    };
+    let frame = Frame {
+        size: (f64::from(w), f64::from(h)),
+        catalog,
+        tag: stance.orientation,
+        turn,
+        lightroom,
+    };
+    let why = |e: NotPlaced, what: &str| match e {
+        NotPlaced::Mirrored => "Lightroom's orientation mirrors the frame".to_string(),
+        NotPlaced::NoSize => NO_SIZE.to_string(),
+        NotPlaced::Unreadable => format!("its {what} does not read"),
+        NotPlaced::PastSliders => "its Transform is past what the sliders reach".to_string(),
+        NotPlaced::PoorFit => "its Transform is no turn and tilts of ours".to_string(),
+    };
+    // The crop laid with no Transform under it.
+    let plain = |edit: &mut Edit, crop: &Crop| match place(crop, constrained, &frame) {
+        Ok(placed) => {
+            edit.geometry = placed.applied(&edit.geometry);
+            Cropped::Carried {
+                drawn_in: placed.drawn_in,
+            }
+        }
+        Err(e) => Cropped::Not(why(e, "crop")),
+    };
+    match (crop, matrix) {
+        (Some(crop), Ok(matrix)) => match place_through(&crop, constrained, &frame, &matrix) {
+            Ok(placed) => {
+                edit.geometry = placed.applied(&edit.geometry);
+                (
+                    Cropped::Carried {
+                        drawn_in: placed.drawn_in,
+                    },
+                    Transformed::Carried,
+                )
+            }
+            Err(e) => (plain(edit, &crop), Transformed::Not(why(e, "Transform"))),
+        },
+        (Some(crop), Err(transformed)) => (plain(edit, &crop), transformed),
+        (None, Ok(matrix)) => match place_transform(&frame, &matrix) {
+            Ok(placed) => {
+                edit.geometry = placed.applied(&edit.geometry);
+                (Cropped::None, Transformed::Carried)
+            }
+            Err(e) => (Cropped::None, Transformed::Not(why(e, "Transform"))),
+        },
+        (None, Err(transformed)) => (Cropped::None, transformed),
+    }
+}
+
+/// What Lightroom's orientation of an image did to its edit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Turned {
+    /// It stands as the frame does here, or Lightroom does not say.
+    Same,
+    /// Turned in Lightroom: the edit's quarter turns take the turn.
+    Turned,
+    /// Mirrored in Lightroom where the frame is not, or the other way:
+    /// a Flip, which no quarter turn carries.
+    Mirrored,
+    /// A code the import does not read, as the catalog spells it.
+    Unread(String),
+}
+
+/// Lightroom's orientation of the image, `lightroom`, laid onto
+/// `edit`'s quarter turns, for the file that stands as `stance` says
+/// (none when it would not say) turned `turn` quarters over its tag.
+pub fn turn_onto(
+    edit: &mut Edit,
+    stance: Option<&Stance>,
+    lightroom: Orientation,
+    turn: u8,
+) -> Turned {
+    let Some(stance) = stance else {
+        return Turned::Same;
+    };
+    let shown = stance.orientation.turned(i32::from(turn % 4));
+    match turns_for(shown, lightroom) {
+        Ok(turns) => {
+            edit.geometry.turns = turns;
+            if turns == 0 {
+                Turned::Same
+            } else {
+                Turned::Turned
+            }
+        }
+        Err(_) => Turned::Mirrored,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lightroom::transform::product;
+    use crate::lightroom::transform::tests::{GUIDED, ends, off_axis};
+
+    /// The plane's crop in pixels: origin and size.
+    fn pixels(p: &Placed, shown: (f32, f32)) -> (f32, f32, f32, f32) {
+        let g = p.applied(&Geometry::default());
+        let (pw, ph) = g.plane_size(shown.0, shown.1);
+        (p.crop.x * pw, p.crop.y * ph, p.crop.w * pw, p.crop.h * ph)
+    }
+
+    fn frame(size: (f64, f64), tag: Orientation) -> Frame {
+        Frame {
+            size,
+            catalog: None,
+            tag,
+            turn: 0,
+            lightroom: None,
+        }
+    }
+
+    fn near(a: f32, b: f32, by: f32) -> bool {
+        (a - b).abs() <= by
+    }
+
+    #[test]
+    fn an_unturned_crop_on_an_untagged_frame_is_its_rectangle() {
+        let crop = Crop {
+            left: 0.1,
+            top: 0.2,
+            right: 0.7,
+            bottom: 0.9,
+            angle: 0.0,
+        };
+        let p = place(&crop, false, &frame((6000.0, 4000.0), Orientation::Normal)).unwrap();
+        assert_eq!((p.turns, p.angle), (0, 0.0));
+        let (x, y, w, h) = pixels(&p, (6000.0, 4000.0));
+        assert!(near(x, 600.0, 0.5) && near(y, 800.0, 0.5), "{x} {y}");
+        assert!(near(w, 3600.0, 0.5) && near(h, 2800.0, 0.5), "{w} {h}");
+        assert_eq!(p.aspect, Aspect::Free);
+        assert!(!p.drawn_in);
+    }
+
+    #[test]
+    fn a_tagged_frame_takes_the_rectangle_the_way_it_is_shown() {
+        // A frame tagged 8 (the camera turned left) is shown on its
+        // side: its own right edge on top. The file's rectangle from
+        // (600, 800) to (4200, 3600) of 6000 by 4000 is shown at
+        // (800, 6000 - 4200) to (3600, 6000 - 600).
+        let crop = Crop {
+            left: 0.1,
+            top: 0.2,
+            right: 0.7,
+            bottom: 0.9,
+            angle: 0.0,
+        };
+        let p = place(
+            &crop,
+            false,
+            &frame((6000.0, 4000.0), Orientation::Rotate270),
+        )
+        .unwrap();
+        assert_eq!(p.turns, 0);
+        let (x, y, w, h) = pixels(&p, (4000.0, 6000.0));
+        assert!(near(x, 800.0, 0.5) && near(y, 1800.0, 0.5), "{x} {y}");
+        assert!(near(w, 2800.0, 0.5) && near(h, 3600.0, 0.5), "{w} {h}");
+        // The other way round, tagged 6, the left edge on top.
+        let p = place(
+            &crop,
+            false,
+            &frame((6000.0, 4000.0), Orientation::Rotate90),
+        )
+        .unwrap();
+        let (x, y, w, h) = pixels(&p, (4000.0, 6000.0));
+        assert!(
+            near(x, 4000.0 - 3600.0, 0.5) && near(y, 600.0, 0.5),
+            "{x} {y}"
+        );
+        assert!(near(w, 2800.0, 0.5) && near(h, 3600.0, 0.5), "{w} {h}");
+    }
+
+    #[test]
+    fn a_turned_crop_is_the_turned_rectangle_level_in_the_plane() {
+        // The catalog's own: a 6000 by 4000 frame at 1.1 degrees, whose
+        // cropped size Lightroom keeps as 5201 by 3901.
+        let crop = Crop {
+            left: 0.066054,
+            top: 1e-6,
+            right: 0.920273,
+            bottom: 1.0,
+            angle: 1.1,
+        };
+        let p = place(&crop, true, &frame((6000.0, 4000.0), Orientation::Normal)).unwrap();
+        assert_eq!(p.angle, 1.1);
+        let (_, _, w, h) = pixels(&p, (6000.0, 4000.0));
+        assert!(near(w, 5201.0, 1.0) && near(h, 3901.0, 1.0), "{w} {h}");
+        // Each corner of Lightroom's rectangle lands on a corner of
+        // ours: the plane's corners taken back to the file are the
+        // rectangle's.
+        let g = p.applied(&Geometry::default());
+        let (x, y, w, h) = pixels(&p, (6000.0, 4000.0));
+        let ours = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+            .map(|q| g.to_source(q, 6000.0, 4000.0));
+        for (a, b) in ours.iter().zip(crop.corners(6000.0, 4000.0)) {
+            assert!(
+                near(a.0, b.0 as f32, 1.0) && near(a.1, b.1 as f32, 1.0),
+                "{a:?} {b:?}"
+            );
+        }
+        // Held to its shape in Lightroom, which is not the frame's:
+        // 4:3 within its rounding, one of the panel's.
+        assert_eq!(p.aspect, Aspect::Ratio { w: 4.0, h: 3.0 });
+        assert!(!p.portrait);
+        // A tall shape of none of the panel's is its own, turned.
+        let tall = Crop {
+            left: 0.3,
+            top: 0.0,
+            right: 0.7,
+            bottom: 1.0,
+            angle: 0.0,
+        };
+        let p = place(&tall, true, &frame((6000.0, 4000.0), Orientation::Normal)).unwrap();
+        assert_eq!(p.aspect, Aspect::Ratio { w: 1.667, h: 1.0 });
+        assert!(p.portrait);
+    }
+
+    #[test]
+    fn a_turned_crop_on_a_frame_on_its_side_keeps_its_corners() {
+        // Tagged 8, 2 degrees: every corner of the file's rectangle,
+        // shown, is a corner of the plane's crop taken back.
+        let crop = Crop {
+            left: 0.08,
+            top: 0.05,
+            right: 0.9,
+            bottom: 0.93,
+            angle: 2.0,
+        };
+        for tag in [
+            Orientation::Rotate270,
+            Orientation::Rotate90,
+            Orientation::Rotate180,
+            Orientation::FlipHorizontal,
+            Orientation::Transpose,
+        ] {
+            let f = frame((6000.0, 4000.0), tag);
+            let p = place(&crop, false, &f).unwrap();
+            let shown = if swaps(tag) {
+                (4000.0, 6000.0)
+            } else {
+                (6000.0, 4000.0)
+            };
+            let g = p.applied(&Geometry::default());
+            let (x, y, w, h) = pixels(&p, shown);
+            let ours: Vec<(f32, f32)> = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+                .iter()
+                .map(|&q| g.to_source(q, shown.0, shown.1))
+                .collect();
+            for c in crop.corners(6000.0, 4000.0) {
+                let s = shown_point(tag, c, 6000.0, 4000.0);
+                assert!(
+                    ours.iter()
+                        .any(|o| near(o.0, s.0 as f32, 1.0) && near(o.1, s.1 as f32, 1.0)),
+                    "{tag:?}: {s:?} not among {ours:?}"
+                );
+            }
+            let expected = if mirrors(tag) { -2.0 } else { 2.0 };
+            assert_eq!(p.angle, expected, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_in_lightroom_becomes_the_edit_s_quarter_turns() {
+        // The file untagged, turned right in Lightroom (`BC`): the
+        // export stands on its side, the file's left edge on top. A
+        // point of the file lands in our plane where Lightroom's
+        // orientation puts it.
+        let crop = Crop {
+            left: 0.1,
+            top: 0.2,
+            right: 0.7,
+            bottom: 0.9,
+            angle: 0.0,
+        };
+        let f = Frame {
+            lightroom: orientation_of("BC"),
+            ..frame((6000.0, 4000.0), Orientation::Normal)
+        };
+        let p = place(&crop, false, &f).unwrap();
+        assert_eq!(p.turns, 3, "a quarter clockwise is three of ours");
+        let g = p.applied(&Geometry::default());
+        let (x, y, w, h) = pixels(&p, (6000.0, 4000.0));
+        assert!(near(w, 2800.0, 0.5) && near(h, 3600.0, 0.5), "{w} {h}");
+        let point = (1000.0, 1000.0);
+        let want = shown_point(Orientation::Rotate90, point, 6000.0, 4000.0);
+        let got = g.to_plane((point.0 as f32, point.1 as f32), 6000.0, 4000.0);
+        assert!(
+            near(got.0, want.0 as f32, 0.5) && near(got.1, want.1 as f32, 0.5),
+            "{got:?} {want:?}"
+        );
+        // And the crop's corner is the shown rectangle's.
+        let corner = shown_point(Orientation::Rotate90, (600.0, 3600.0), 6000.0, 4000.0);
+        assert!(near(x, corner.0 as f32, 0.5) && near(y, corner.1 as f32, 0.5));
+        // A Lightroom turn agreeing with the tag adds none.
+        let f = Frame {
+            lightroom: orientation_of("DA"),
+            ..frame((6000.0, 4000.0), Orientation::Rotate270)
+        };
+        assert_eq!(place(&crop, false, &f).unwrap().turns, 0);
+        // A mirror Lightroom has and the frame has not is refused.
+        let f = Frame {
+            lightroom: Some(Orientation::FlipHorizontal),
+            ..frame((6000.0, 4000.0), Orientation::Normal)
+        };
+        assert_eq!(place(&crop, false, &f), Err(NotPlaced::Mirrored));
+    }
+
+    #[test]
+    fn the_shares_are_of_the_catalog_s_frame_and_land_on_ours() {
+        // Lightroom's 6000 by 4000 against our 6024 by 4016 of the same
+        // sensor: the crop's middle is the frame's middle either way.
+        let crop = Crop {
+            left: 0.25,
+            top: 0.25,
+            right: 0.75,
+            bottom: 0.75,
+            angle: 0.0,
+        };
+        let f = Frame {
+            catalog: Some((6000.0, 4000.0)),
+            ..frame((6024.0, 4016.0), Orientation::Normal)
+        };
+        let p = place(&crop, true, &f).unwrap();
+        let (x, y, w, h) = pixels(&p, (6024.0, 4016.0));
+        assert!(near(x + w / 2.0, 3012.0, 0.5) && near(y + h / 2.0, 2008.0, 0.5));
+        assert!(near(w, 3012.0, 0.5) && near(h, 2008.0, 0.5));
+        // Its shape the frame's own: held as Original.
+        assert_eq!(p.aspect, Aspect::Original);
+    }
+
+    #[test]
+    fn a_crop_past_the_turned_picture_is_drawn_in_to_stay_on_it() {
+        // The whole frame at 5 degrees: its corners are off the picture,
+        // which ours never shows, so it is drawn in about its center.
+        let crop = Crop {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+            angle: 5.0,
+        };
+        let f = frame((6000.0, 4000.0), Orientation::Normal);
+        let p = place(&crop, false, &f).unwrap();
+        assert!(p.drawn_in);
+        let g = p.applied(&Geometry::default());
+        assert!(g.fits(&p.crop, 6000.0, 4000.0));
+        assert_eq!(g.effective_crop(6000.0, 4000.0, None), p.crop);
+    }
+
+    /// An edge finite but far past the frame, on a turned crop, runs
+    /// the arithmetic past the floats: refused, not placed as `NaN`.
+    #[test]
+    fn a_crop_past_the_floats_is_not_placed() {
+        let crop = Crop {
+            left: 0.0,
+            top: 0.0,
+            right: 1e300,
+            bottom: 0.9,
+            angle: 5.0,
+        };
+        let f = frame((6000.0, 4000.0), Orientation::Normal);
+        for constrained in [false, true] {
+            assert_eq!(
+                place(&crop, constrained, &f),
+                Err(NotPlaced::Unreadable),
+                "{constrained}"
+            );
+        }
+    }
+
+    /// A crop key there and no finite number is a crop that does not
+    /// read, not an edge at the file's own; `HasCrop` false is still no
+    /// crop.
+    #[test]
+    fn a_crop_key_that_is_no_number_is_no_crop_and_says_so() {
+        let words = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        for v in ["nan", "NaN", "inf", "-inf", "infinity", "wide"] {
+            for key in KEYS {
+                let w = words(&[("CropLeft", "0.1"), ("CropTop", "0.1"), (key, v)]);
+                assert!(Crop::unreadable(&w), "{key} {v}");
+                assert_eq!(Crop::of(&w), None, "{key} {v}");
+            }
+            let off = words(&[("HasCrop", "False"), ("CropAngle", v)]);
+            assert!(!Crop::unreadable(&off), "{v}");
+            assert_eq!(Crop::of(&off), None, "{v}");
+        }
+        let fine = words(&[("CropLeft", "0.1"), ("CropAngle", "2")]);
+        assert!(!Crop::unreadable(&fine));
+        assert!(Crop::of(&fine).is_some());
+    }
+
+    #[test]
+    fn no_size_is_no_crop() {
+        let crop = Crop {
+            left: 0.1,
+            top: 0.1,
+            right: 0.9,
+            bottom: 0.9,
+            angle: 0.0,
+        };
+        assert_eq!(
+            place(&crop, false, &frame((0.0, 0.0), Orientation::Normal)),
+            Err(NotPlaced::NoSize)
+        );
+    }
+
+    #[test]
+    fn the_four_codes_read_and_others_do_not() {
+        assert_eq!(orientation_of("AB"), Some(Orientation::Normal));
+        assert_eq!(orientation_of("BC"), Some(Orientation::Rotate90));
+        assert_eq!(orientation_of("CD"), Some(Orientation::Rotate180));
+        assert_eq!(orientation_of("DA"), Some(Orientation::Rotate270));
+        assert_eq!(orientation_of("BA"), Some(Orientation::FlipHorizontal));
+        assert_eq!(orientation_of("AD"), Some(Orientation::Transpose));
+        assert_eq!(orientation_of("DC"), Some(Orientation::FlipVertical));
+        assert_eq!(orientation_of("CB"), Some(Orientation::Transverse));
+        assert_eq!(orientation_of("XY"), None);
+        assert_eq!(orientation_of(""), None);
+        // Each code read as the corners it names: the file's top left
+        // and top right land where its letters are in the shown frame.
+        let corners = |o: Orientation| {
+            let (w, h) = (6.0, 4.0);
+            let (sw, sh) = if swaps(o) { (h, w) } else { (w, h) };
+            let named = |p: (f64, f64)| match (p.0 == 0.0, p.1 == 0.0) {
+                (true, true) => 'A',
+                (false, true) => 'B',
+                (false, false) => 'C',
+                (true, false) => 'D',
+            };
+            let at = |p: (f64, f64)| {
+                let s = shown_point(o, p, w, h);
+                named(((s.0 / sw).round(), (s.1 / sh).round()))
+            };
+            format!("{}{}", at((0.0, 0.0)), at((w, 0.0)))
+        };
+        for code in ["AB", "BC", "CD", "DA", "BA", "AD", "DC", "CB"] {
+            assert_eq!(corners(orientation_of(code).unwrap()), code);
+        }
+    }
+
+    /// The Upright in settings holding `transform` as a Guided one's.
+    fn matrix(transform: &str) -> Matrix {
+        let words = BTreeMap::from([
+            ("PerspectiveUpright".to_string(), "5".to_string()),
+            ("UprightTransform_5".to_string(), transform.to_string()),
+        ]);
+        match Transform::upright(&words) {
+            Transform::Matrix(m) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The matrix Lightroom would keep for a correction that is `g`
+    /// exactly, on an untagged frame `w` by `h` with no quarter turn:
+    /// the file's shares to the plane's, the inverse of `to_source`
+    /// with tilts of any size.
+    fn as_lightroom_keeps(
+        angle: f64,
+        vertical: f64,
+        horizontal: f64,
+        (w, h): (f64, f64),
+    ) -> Matrix {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (kh, kv) = (
+            horizontal.to_radians().tan() / (w / 2.0),
+            -vertical.to_radians().tan() / (h / 2.0),
+        );
+        let core = [[cos, -sin, 0.0], [sin, cos, 0.0], [kh, kv, 1.0]];
+        let to = [[1.0, 0.0, w / 2.0], [0.0, 1.0, h / 2.0], [0.0, 0.0, 1.0]];
+        let from = [[1.0, 0.0, -w / 2.0], [0.0, 1.0, -h / 2.0], [0.0, 0.0, 1.0]];
+        let pixels = [[w, 0.0, 0.0], [0.0, h, 0.0], [0.0, 0.0, 1.0]];
+        let shares = [[1.0 / w, 0.0, 0.0], [0.0, 1.0 / h, 0.0], [0.0, 0.0, 1.0]];
+        let to_source = product(&to, &product(&core, &from));
+        let m = product(
+            &shares,
+            &product(&transform::inverse(&to_source).unwrap(), &pixels),
+        );
+        m.map(|row| row.map(|v| v / m[2][2]))
+    }
+
+    #[test]
+    fn a_crop_over_a_correction_of_our_own_kind_is_placed_exactly() {
+        let size = (6000.0, 4000.0);
+        let f = frame(size, Orientation::Normal);
+        for (angle, vertical, horizontal) in [
+            (3.5, 12.0, -7.0),
+            (-1.2, 0.0, 25.0),
+            (0.0, -30.0, 0.0),
+            (10.0, 0.0, 0.0),
+        ] {
+            let m = as_lightroom_keeps(angle, vertical, horizontal, size);
+            let crop = Crop {
+                left: 0.3,
+                top: 0.25,
+                right: 0.7,
+                bottom: 0.65,
+                angle: 0.0,
+            };
+            let p = place_through(&crop, true, &f, &m).unwrap();
+            let said = format!("{angle} {vertical} {horizontal}: {p:?}");
+            let (v, h) = p.keystone.unwrap();
+            assert!(near(p.angle, angle as f32, 1e-3), "{said}");
+            assert!(
+                near(v, vertical as f32, 1e-3) && near(h, horizontal as f32, 1e-3),
+                "{said}"
+            );
+            let (x, y, cw, ch) = pixels(&p, (6000.0, 4000.0));
+            assert!(near(x, 1800.0, 0.05) && near(y, 1000.0, 0.05), "{said}");
+            assert!(near(cw, 2400.0, 0.05) && near(ch, 1600.0, 0.05), "{said}");
+            assert!(!p.drawn_in, "{said}");
+            assert_eq!(
+                (p.turns, p.aspect, p.portrait),
+                (0, Aspect::Original, false)
+            );
+            // Laid on an edit, the tilts are the Upright's.
+            let g = p.applied(&Geometry {
+                vertical: 5.0,
+                flip: true,
+                ..Geometry::default()
+            });
+            assert_eq!((g.vertical, g.horizontal, g.flip), (v, h, true));
+        }
+        // With no Upright under it a crop leaves the tilts alone.
+        let crop = Crop {
+            left: 0.1,
+            top: 0.2,
+            right: 0.7,
+            bottom: 0.9,
+            angle: 0.0,
+        };
+        let p = place(&crop, false, &f).unwrap();
+        assert_eq!(p.keystone, None);
+        let kept = Geometry {
+            vertical: 5.0,
+            ..Geometry::default()
+        };
+        assert_eq!(p.applied(&kept).vertical, 5.0);
+    }
+
+    /// The frames of the catalog the Uprights were read from, with the
+    /// crop Lightroom drew over each and its orientation of the image.
+    fn guided() -> [(Matrix, Crop, bool, Frame); 3] {
+        let of = |n: usize, crop: [f64; 4], held: bool, o: Orientation| {
+            let size = GUIDED[n].size;
+            (
+                matrix(GUIDED[n].transform),
+                Crop {
+                    left: crop[0],
+                    top: crop[1],
+                    right: crop[2],
+                    bottom: crop[3],
+                    angle: 0.0,
+                },
+                held,
+                Frame {
+                    size,
+                    catalog: Some(size),
+                    tag: o,
+                    turn: 0,
+                    lightroom: Some(o),
+                },
+            )
+        };
+        [
+            of(
+                0,
+                [0.07801, 0.049951, 0.856236, 0.977599],
+                false,
+                Orientation::Rotate90,
+            ),
+            of(
+                1,
+                [0.185894, 0.041166, 0.803458, 0.967512],
+                true,
+                Orientation::Rotate180,
+            ),
+            of(
+                2,
+                [0.0, 0.141567, 0.914771, 0.872578],
+                false,
+                Orientation::Normal,
+            ),
+        ]
+    }
+
+    /// How far the placed crop's corners stand from where Lightroom's
+    /// rectangle's do on the shown picture, at the farthest, in pixels:
+    /// each of Lightroom's taken back through its matrix to the file
+    /// and shown the frame's way, against ours through `to_source`.
+    fn corners_apart(p: &Placed, crop: &Crop, m: &Matrix, f: &Frame) -> f64 {
+        let (w, h) = f.size;
+        let (cw, ch) = f.catalog.unwrap_or(f.size);
+        let shown = f.tag.turned(i32::from(f.turn % 4));
+        let (sw, sh) = if swaps(shown) { (h, w) } else { (w, h) };
+        let back = transform::inverse(m).unwrap();
+        let g = p.applied(&Geometry::default());
+        let (pw, ph) = g.plane_size(sw as f32, sh as f32);
+        let c = p.crop;
+        let ours = [
+            (c.x, c.y),
+            (c.x + c.w, c.y),
+            (c.x + c.w, c.y + c.h),
+            (c.x, c.y + c.h),
+        ]
+        .map(|(x, y)| g.to_source((x * pw, y * ph), sw as f32, sh as f32));
+        crop.corners(cw, ch)
+            .iter()
+            .map(|corner| {
+                let share = transform::through(&back, (corner.0 / cw, corner.1 / ch)).unwrap();
+                let at = shown_point(shown, (share.0 * w, share.1 * h), w, h);
+                ours.iter()
+                    .map(|o| (f64::from(o.0) - at.0).hypot(f64::from(o.1) - at.1))
+                    .fold(f64::MAX, f64::min)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// A file's point, in shares, in the plane `g` gives the frame.
+    fn in_plane(g: &Geometry, f: &Frame, share: (f64, f64)) -> (f64, f64) {
+        let (w, h) = f.size;
+        let shown = f.tag.turned(i32::from(f.turn % 4));
+        let (sw, sh) = if swaps(shown) { (h, w) } else { (w, h) };
+        let s = shown_point(shown, (share.0 * w, share.1 * h), w, h);
+        let q = g.to_plane((s.0 as f32, s.1 as f32), sw as f32, sh as f32);
+        (f64::from(q.0), f64::from(q.1))
+    }
+
+    #[test]
+    fn the_catalogs_crops_land_where_lightroom_drew_them_over_its_uprights() {
+        let frames = guided();
+        // Held upside down, four guides, the crop held square: a
+        // correction of well under a degree each way.
+        let (m, crop, held, f) = &frames[1];
+        let p = place_through(crop, *held, f, m).unwrap();
+        assert!(near(p.angle, 0.084, 0.01), "{p:?}");
+        let (v, h) = p.keystone.unwrap();
+        assert!(near(v, 0.437, 0.01) && near(h, -0.623, 0.01), "{p:?}");
+        assert_eq!(
+            (p.turns, p.aspect, p.portrait, p.drawn_in),
+            (0, Aspect::Ratio { w: 1.0, h: 1.0 }, false, false)
+        );
+        // Lightroom's export of it is 4773 square; ours a hundredth
+        // smaller, the scale the fit gives up to stand nearest.
+        let (_, _, cw, ch) = pixels(&p, (7728.0, 5152.0));
+        assert!(near(cw, 4720.8, 1.0) && near(ch, 4720.8, 1.0), "{cw} {ch}");
+        let apart = corners_apart(&p, crop, m, f);
+        assert!(apart < 3.0, "{apart}");
+
+        // Held level, two level guides and one plumb.
+        let (m, crop, held, f) = &frames[2];
+        let p = place_through(crop, *held, f, m).unwrap();
+        assert!(near(p.angle, -1.196, 0.01), "{p:?}");
+        let (v, h) = p.keystone.unwrap();
+        assert!(near(v, 0.697, 0.01) && near(h, 0.969, 0.01), "{p:?}");
+        assert_eq!((p.turns, p.aspect, p.drawn_in), (0, Aspect::Free, false));
+        // Lightroom's is 7069 by 3766: the same shape.
+        let (_, _, cw, ch) = pixels(&p, (7728.0, 5152.0));
+        assert!(near(cw / ch, 7069.0 / 3766.0, 1e-3), "{cw} {ch}");
+        let apart = corners_apart(&p, crop, m, f);
+        assert!(apart < 10.0, "{apart}");
+
+        // Held on its side, the strongest of the three: a tilt of
+        // nearly seven on the slider, which stands as the vertical one
+        // on a frame shown on its side. Lightroom's crop runs some
+        // seventy pixels past the file's edge at one corner, so ours is
+        // drawn in, at Lightroom's shape (3859 by 4856).
+        let (m, crop, held, f) = &frames[0];
+        let p = place_through(crop, *held, f, m).unwrap();
+        assert!(near(p.angle, -2.325, 0.01), "{p:?}");
+        let (v, h) = p.keystone.unwrap();
+        assert!(near(v, 6.697, 0.01) && near(h, -0.221, 0.01), "{p:?}");
+        assert_eq!((p.turns, p.aspect, p.drawn_in), (0, Aspect::Free, true));
+        let (_, _, cw, ch) = pixels(&p, (4160.0, 6240.0));
+        assert!(near(cw / ch, 3859.0 / 4856.0, 1e-3), "{cw} {ch}");
+        // Before it is drawn in, the fitted rectangle stands within
+        // half a percent of Lightroom's side from Lightroom's own.
+        let (g, c, _) = fit_through(crop, f, m).unwrap();
+        let fitted = Placed {
+            crop: c,
+            ..p.clone()
+        };
+        assert!(!g.fits(&c, 4160.0, 6240.0));
+        let apart = corners_apart(&fitted, crop, m, f);
+        assert!(apart < 25.0, "{apart}");
+    }
+
+    #[test]
+    fn an_auto_uprights_crop_turned_besides_lands_to_the_pixel() {
+        // The same catalog's Auto: Lightroom's analysis, kept as mode
+        // 1's transform, and over it a square crop turned 4.76 degrees.
+        // Auto is a turn of the camera and one scale, which is of our
+        // kind but for where its center stands, so the fit is close.
+        let size = (7728.0, 5152.0);
+        let m = matrix(
+            "1.018988782,-0.007759423,-0.004934913,0.019090474,1.019980469,\
+             -0.018844329,0.000124045,0.001367346,1.000000000",
+        );
+        let crop = Crop {
+            left: 0.196395,
+            top: 0.077289,
+            right: 0.843322,
+            bottom: 0.898495,
+            angle: -4.76,
+        };
+        let f = frame(size, Orientation::Normal);
+        let p = place_through(&crop, true, &f, &m).unwrap();
+        assert!(near(p.angle, -5.473, 0.01), "{p:?}");
+        let (v, h) = p.keystone.unwrap();
+        assert!(near(v, 0.040, 0.01) && near(h, 0.001, 0.01), "{p:?}");
+        assert_eq!(
+            (p.aspect, p.drawn_in),
+            (Aspect::Ratio { w: 1.0, h: 1.0 }, false)
+        );
+        // Lightroom's export is 4631 square.
+        let (_, _, cw, ch) = pixels(&p, (7728.0, 5152.0));
+        assert!(near(cw, 4547.0, 1.5) && near(ch, 4547.0, 1.5), "{cw} {ch}");
+        let apart = corners_apart(&p, &crop, &m, &f);
+        assert!(apart < 1.5, "{apart}");
+        // Laid with no thought for the Upright, the crop's own angle
+        // alone is carried and its corners stand tens of pixels off.
+        let plain = place(&crop, true, &f).unwrap();
+        assert_eq!((plain.angle, plain.keystone), (-4.76, None));
+        assert!(corners_apart(&plain, &crop, &m, &f) > 40.0);
+    }
+
+    #[test]
+    fn lightrooms_guides_stand_level_and_plumb_in_the_fitted_plane() {
+        // What the Upright was for: the lines its guides were drawn
+        // along. Through Lightroom's own matrix they are level and
+        // plumb exactly; through the turn and tilts fitted to it, to a
+        // quarter of a degree, with a crop over it or with none.
+        for (n, (m, crop, held, f)) in guided().iter().enumerate() {
+            let placed = place_through(crop, *held, f, m)
+                .unwrap()
+                .applied(&Geometry::default());
+            let alone = place_transform(f, m).unwrap().applied(&Geometry::default());
+            let plain = Geometry::default();
+            for guide in GUIDED[n].guides {
+                let [a, b] = ends(guide);
+                let off = |g: &Geometry| off_axis(in_plane(g, f, a), in_plane(g, f, b));
+                assert!(off(&placed) < 0.25, "{n} {guide}: {}", off(&placed));
+                assert!(off(&alone) < 0.25, "{n} {guide}: {}", off(&alone));
+                assert!(off(&plain) > off(&placed), "{n} {guide}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_upright_with_no_crop_sets_the_turn_and_the_tilts() {
+        let frames = guided();
+        let (m, _, _, f) = &frames[2];
+        let l = place_transform(f, m).unwrap();
+        assert_eq!(l.turns, 0);
+        assert!(near(l.angle, -1.173, 0.01), "{l:?}");
+        assert!(
+            near(l.vertical, 0.671, 0.01) && near(l.horizontal, 0.968, 0.01),
+            "{l:?}"
+        );
+        // This Upright's whole picture lies on ours, no blank beside
+        // it: Lightroom's frame, and so the crop.
+        let (c, aspect, portrait) = l.frame.unwrap();
+        assert!(
+            near(c.x, 0.0206, 0.001) && near(c.y, 0.0050, 0.001),
+            "{c:?}"
+        );
+        assert!(
+            near(c.w, 0.9658, 0.001) && near(c.h, 0.9658, 0.001),
+            "{c:?}"
+        );
+        assert_eq!((aspect, portrait), (Aspect::Original, false));
+        let had = Geometry {
+            crop: Some(geometry::Crop::of([0.1, 0.1, 0.5, 0.5])),
+            aspect: Aspect::Free,
+            flip: true,
+            ..Geometry::default()
+        };
+        let g = l.applied(&had);
+        assert_eq!((g.crop, g.aspect, g.flip), (Some(c), aspect, true));
+        assert_eq!(
+            (g.angle, g.vertical, g.horizontal),
+            (l.angle, l.vertical, l.horizontal)
+        );
+        // One that shows blank beside the picture (the first frame's,
+        // which tilts it hard) leaves the crop and its shape as the
+        // edit had them: the frame is ours to draw.
+        let (m, _, _, f) = &frames[0];
+        let l = place_transform(f, m).unwrap();
+        assert_eq!(l.frame, None, "{l:?}");
+        let g = l.applied(&had);
+        assert_eq!((g.crop, g.aspect, g.flip), (had.crop, had.aspect, true));
+        assert_eq!(g.horizontal, l.horizontal);
+    }
+
+    /// Settings holding the Transform sliders `set`, each by its key's
+    /// last word, as the matrix a file `size` at `focal35` gives.
+    fn sliders(set: &[(&str, &str)], size: (f64, f64), focal35: Option<f64>) -> Matrix {
+        let words = set
+            .iter()
+            .map(|(k, v)| (format!("Perspective{k}"), v.to_string()))
+            .collect();
+        match Transform::of(&words, size, focal35) {
+            Transform::Matrix(m) => m,
+            other => panic!("no matrix: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_turn_a_scale_and_an_offset_of_the_sliders_come_back_exactly() {
+        // Rotate, Scale and the offsets are a turn and a rectangle of
+        // our plane, so Lightroom's frame under them is a crop of ours
+        // to the pixel, however the file stands.
+        let size = (6000.0, 4000.0);
+        for tag in [
+            Orientation::Normal,
+            Orientation::Rotate90,
+            Orientation::Rotate180,
+            Orientation::Rotate270,
+        ] {
+            let f = Frame {
+                size,
+                catalog: None,
+                tag,
+                turn: 0,
+                lightroom: None,
+            };
+            let m = sliders(
+                &[("Rotate", "4"), ("Scale", "130"), ("X", "3"), ("Y", "-2")],
+                size,
+                None,
+            );
+            let l = place_transform(&f, &m).unwrap();
+            assert!(near(l.angle.abs(), 4.0, 1e-3), "{tag:?}: {l:?}");
+            assert_eq!((l.vertical, l.horizontal), (0.0, 0.0), "{tag:?}");
+            let (c, aspect, _) = l.frame.unwrap();
+            assert_eq!(aspect, Aspect::Original, "{tag:?}");
+            let g = l.applied(&Geometry::default());
+            // Each corner of the crop is the file's point Lightroom's
+            // frame has at that corner.
+            let (sw, sh) = if swaps(tag) { (size.1, size.0) } else { size };
+            let (pw, ph) = g.plane_size(sw as f32, sh as f32);
+            let back = transform::inverse(&m).unwrap();
+            let mut seen = 0;
+            for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let share = transform::through(&back, (cx, cy)).unwrap();
+                let want = shown_point(tag, (share.0 * size.0, share.1 * size.1), size.0, size.1);
+                // The crop's corners in the picture as shown.
+                let hit = [
+                    (c.x, c.y),
+                    (c.x + c.w, c.y),
+                    (c.x + c.w, c.y + c.h),
+                    (c.x, c.y + c.h),
+                ]
+                .iter()
+                .any(|(x, y)| {
+                    let at = g.to_source((x * pw, y * ph), sw as f32, sh as f32);
+                    (f64::from(at.0) - want.0).hypot(f64::from(at.1) - want.1) < 1.0
+                });
+                seen += usize::from(hit);
+            }
+            assert_eq!(seen, 4, "{tag:?}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn a_light_tilt_of_the_sliders_is_carried_and_a_strong_one_is_not() {
+        let size = (6000.0, 4000.0);
+        let f = Frame {
+            size,
+            catalog: None,
+            tag: Orientation::Normal,
+            turn: 0,
+            lightroom: None,
+        };
+        // A light tilt is ours nearly: the picture is stretched a
+        // little along it, which the fit spreads over the frame.
+        let l = place_transform(&f, &sliders(&[("Vertical", "-10")], size, Some(28.0))).unwrap();
+        assert!(l.vertical.abs() > 1.0 && l.horizontal.abs() < 0.01, "{l:?}");
+        assert!(l.angle.abs() < 0.01, "{l:?}");
+        // The two tilts are one, along a diagonal: both of ours move.
+        let both = sliders(&[("Vertical", "-8"), ("Horizontal", "6")], size, Some(28.0));
+        let l = place_transform(&f, &both).unwrap();
+        assert!(l.vertical.abs() > 1.0 && l.horizontal.abs() > 1.0, "{l:?}");
+        // A strong one stretches the picture more than a turn and
+        // tilts come near, and so does a strong Aspect. A Vertical of
+        // 40 at 41 mm and an Aspect of 25 were carried under a bound of
+        // three hundredths, the picture a tenth longer one way than
+        // Lightroom's; and an Aspect under an offset came across as a
+        // horizontal tilt of 1.9 degrees Lightroom never made.
+        for set in [
+            &[("Vertical", "60")][..],
+            &[("Vertical", "40")],
+            &[("Horizontal", "-56"), ("Vertical", "16"), ("Scale", "114")],
+            &[("Aspect", "100")],
+            &[("Aspect", "25")],
+            &[("Aspect", "-50"), ("X", "50")],
+        ] {
+            let m = sliders(set, size, Some(41.0));
+            assert_eq!(place_transform(&f, &m), Err(NotPlaced::PoorFit), "{set:?}");
+        }
+    }
+
+    #[test]
+    fn sliders_that_tilt_nothing_are_fitted_with_no_tilt() {
+        // Off center a tilt changes the aspect locally, so an Aspect
+        // under an offset was fitted as a tilt of 0.4 degrees that
+        // Lightroom never made. Carried or not, it is never a tilt.
+        let size = (6000.0, 4000.0);
+        let f = frame(size, Orientation::Normal);
+        let crop = Crop {
+            left: 0.1,
+            top: 0.1,
+            right: 0.9,
+            bottom: 0.9,
+            angle: 0.0,
+        };
+        for set in [
+            &[("Aspect", "-10"), ("X", "50")][..],
+            &[("Aspect", "-5"), ("X", "100")],
+            &[("Aspect", "10"), ("Y", "-40"), ("Rotate", "3")],
+        ] {
+            let m = sliders(set, size, None);
+            match place_transform(&f, &m) {
+                Ok(l) => assert_eq!((l.vertical, l.horizontal), (0.0, 0.0), "{set:?}"),
+                Err(e) => assert_eq!(e, NotPlaced::PoorFit, "{set:?}"),
+            }
+            match place_through(&crop, false, &f, &m) {
+                Ok(p) => assert_eq!(p.keystone, Some((0.0, 0.0)), "{set:?}"),
+                Err(e) => assert_eq!(e, NotPlaced::PoorFit, "{set:?}"),
+            }
+        }
+        // Aspect -10 under X 50 and a crop is near enough to carry.
+        let m = sliders(&[("Aspect", "-10"), ("X", "50")], size, None);
+        assert!(place_through(&crop, false, &f, &m).is_ok());
+    }
+
+    #[test]
+    fn the_miss_is_measured_in_lightrooms_picture() {
+        // At 18 mm a Vertical of 80 shrinks the picture's top, where a
+        // miss in the source reads under a hundredth of the frame and
+        // in Lightroom's picture over it.
+        let size = (6000.0, 4000.0);
+        let f = frame(size, Orientation::Normal);
+        let m = sliders(&[("Vertical", "80")], size, Some(18.0));
+        assert_eq!(place_transform(&f, &m), Err(NotPlaced::PoorFit));
+    }
+
+    #[test]
+    fn a_crop_over_an_upright_frames_one_picture_however_the_file_stands() {
+        let frames = guided();
+        let (m, crop, _, f) = &frames[2];
+        let level = place_through(crop, false, f, m).unwrap();
+        // The same file tagged each way, shown as its tag says.
+        for tag in [
+            Orientation::Normal,
+            Orientation::Rotate90,
+            Orientation::Rotate180,
+            Orientation::Rotate270,
+        ] {
+            let f = Frame {
+                tag,
+                lightroom: None,
+                ..*f
+            };
+            let p = place_through(crop, false, &f, m).unwrap();
+            assert_eq!((p.turns, p.drawn_in), (0, false), "{tag:?}");
+            assert!(near(p.angle, level.angle, 1e-3), "{tag:?}: {p:?}");
+            let apart = corners_apart(&p, crop, m, &f);
+            assert!(apart < 10.0, "{tag:?}: {apart}");
+        }
+        // Turned in Lightroom, or turned here and not there: the edit's
+        // quarter turns stand it as Lightroom does, and the tilts turn
+        // with it.
+        for (tag, turn, lightroom, turns) in [
+            (Orientation::Normal, 0, Orientation::Rotate90, 3),
+            (Orientation::Rotate270, 0, Orientation::Normal, 3),
+            (Orientation::Normal, 1, Orientation::Normal, 1),
+            (Orientation::Rotate90, 2, Orientation::Rotate180, 1),
+        ] {
+            let f = Frame {
+                tag,
+                turn,
+                lightroom: Some(lightroom),
+                ..*f
+            };
+            let p = place_through(crop, false, &f, m).unwrap();
+            assert_eq!((p.turns, p.drawn_in), (turns, false), "{tag:?} {turn}");
+            assert!(near(p.angle, level.angle, 1e-3), "{tag:?} {turn}: {p:?}");
+            let apart = corners_apart(&p, crop, m, &f);
+            assert!(apart < 10.0, "{tag:?} {turn}: {apart}");
+        }
+        // Mirrored by its tag and shown so in Lightroom too: the turn
+        // goes the other way round.
+        let f = Frame {
+            tag: Orientation::FlipHorizontal,
+            lightroom: Some(Orientation::FlipHorizontal),
+            ..*f
+        };
+        let p = place_through(crop, false, &f, m).unwrap();
+        assert!(near(p.angle, -level.angle, 1e-3), "{p:?}");
+        assert!(corners_apart(&p, crop, m, &f) < 10.0);
+        // Mirrored in Lightroom alone: not carried, as a crop is not.
+        let f = Frame {
+            tag: Orientation::Normal,
+            lightroom: Some(Orientation::FlipHorizontal),
+            ..f
+        };
+        assert_eq!(place_through(crop, false, &f, m), Err(NotPlaced::Mirrored));
+        assert_eq!(place_transform(&f, m), Err(NotPlaced::Mirrored));
+        // A frame of no size.
+        let f = frame((0.0, 0.0), Orientation::Normal);
+        assert_eq!(place_through(crop, false, &f, m), Err(NotPlaced::NoSize));
+    }
+
+    #[test]
+    fn an_upright_past_the_sliders_or_not_of_our_kind_is_refused() {
+        let size = (6000.0, 4000.0);
+        let f = frame(size, Orientation::Normal);
+        let crop = Crop {
+            left: 0.4,
+            top: 0.4,
+            right: 0.6,
+            bottom: 0.6,
+            angle: 0.0,
+        };
+        // A tilt of 43, three past the slider's end; a turn of 50.
+        let m = as_lightroom_keeps(0.0, 43.0, 0.0, size);
+        assert_eq!(
+            place_through(&crop, false, &f, &m),
+            Err(NotPlaced::PastSliders)
+        );
+        assert_eq!(place_transform(&f, &m), Err(NotPlaced::PastSliders));
+        let m = as_lightroom_keeps(0.0, 0.0, -43.0, size);
+        assert_eq!(
+            place_through(&crop, false, &f, &m),
+            Err(NotPlaced::PastSliders)
+        );
+        let m = as_lightroom_keeps(50.0, 0.0, 0.0, size);
+        assert_eq!(
+            place_through(&crop, false, &f, &m),
+            Err(NotPlaced::PastSliders)
+        );
+        // At the sliders' ends it is carried.
+        let m = as_lightroom_keeps(0.0, 39.5, 0.0, size);
+        let p = place_through(&crop, false, &f, &m).unwrap();
+        assert!(near(p.keystone.unwrap().0, 39.5, 1e-3), "{p:?}");
+        // One axis stretched by three tenths: no turn and tilts come
+        // within a hundredth of the crop's side.
+        let m = [[1.3, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert_eq!(place_through(&crop, false, &f, &m), Err(NotPlaced::PoorFit));
+        assert_eq!(place_transform(&f, &m), Err(NotPlaced::PoorFit));
+        // By a hundredth, it is carried, a little off.
+        let m = [[1.01, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(place_through(&crop, false, &f, &m).is_ok());
+    }
+
+    fn settings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Settings of the third Guided frame: its Upright, and the crop
+    /// Lightroom drew over it first.
+    fn guided_settings() -> [(&'static str, &'static str); 6] {
+        [
+            ("CropTop", "0.141567"),
+            ("CropRight", "0.914771"),
+            ("CropBottom", "0.872578"),
+            ("PerspectiveUpright", "5"),
+            ("UprightTransform_5", GUIDED[2].transform),
+            ("PerspectiveScale", "100"),
+        ]
+    }
+
+    /// `words` laid onto an edit already tilted 3 on a file of the
+    /// third Guided frame's size, or on one that says none: what became
+    /// of the crop and the Transform, and the geometry.
+    fn lay(words: &BTreeMap<String, String>, sized: bool) -> ((Cropped, Transformed), Geometry) {
+        let stance = Stance {
+            orientation: Orientation::Normal,
+            size: Some((7728, 5152)),
+            mosaic: None,
+        };
+        let mut edit = Edit::default();
+        edit.geometry.vertical = 3.0;
+        let did = crop_and_transform_onto(
+            &mut edit,
+            sized.then_some(&stance),
+            words,
+            Some((7728.0, 5152.0)),
+            None,
+            None,
+            0,
+        );
+        (did, edit.geometry)
+    }
+
+    #[test]
+    fn settings_with_a_transform_lay_their_crop_through_it() {
+        let cropped = guided_settings();
+        // Both carried: the crop, and the turn and tilts it stands in.
+        let (did, g) = lay(&settings(&cropped), true);
+        assert_eq!(
+            did,
+            (Cropped::Carried { drawn_in: false }, Transformed::Carried)
+        );
+        assert!(
+            near(g.angle, -1.196, 0.01) && near(g.vertical, 0.697, 0.01),
+            "{g:?}"
+        );
+        assert!(near(g.horizontal, 0.969, 0.01) && g.crop.is_some(), "{g:?}");
+        // The Upright alone: Lightroom's settings hold no crop, and
+        // its whole frame, which lies on the picture, is ours.
+        let (did, alone) = lay(&settings(&cropped[3..]), true);
+        assert_eq!(did, (Cropped::None, Transformed::Carried));
+        assert!(
+            near(alone.angle, -1.173, 0.01) && near(alone.vertical, 0.671, 0.01),
+            "{alone:?}"
+        );
+        assert!(alone.crop.is_some_and(|c| near(c.w, 0.9658, 0.001)));
+        // A Transform slider over it: the two are one transform, the
+        // frame under a Scale of 114 the smaller by as much, the turn
+        // and the tilts nearly the same.
+        let mut words = settings(&cropped[3..]);
+        words.insert("PerspectiveScale".into(), "114".into());
+        let (did, g) = lay(&words, true);
+        assert_eq!(did, (Cropped::None, Transformed::Carried));
+        assert!(
+            near(g.angle, alone.angle, 0.05) && near(g.vertical, alone.vertical, 0.05),
+            "{g:?}"
+        );
+        assert!(
+            g.crop.is_some_and(|c| near(c.w, 0.9658 / 1.14, 0.002)),
+            "{g:?}"
+        );
+        // The sliders with no Upright under them are a Transform too.
+        let mut words = settings(&cropped[..3]);
+        words.insert("PerspectiveScale".into(), "114".into());
+        assert_eq!(
+            lay(&words, true).0,
+            (Cropped::Carried { drawn_in: false }, Transformed::Carried)
+        );
+        // Settings with neither.
+        assert_eq!(
+            lay(&settings(&[("Exposure2012", "0.5")]), true).0,
+            (Cropped::None, Transformed::None)
+        );
+    }
+
+    #[test]
+    fn a_transform_not_carried_leaves_the_crop_laid_without_it() {
+        let cropped = guided_settings();
+        let carried = Cropped::Carried { drawn_in: false };
+        // A slider that does not read holds the Upright back with it:
+        // the crop is laid as with none, the edit's tilt as it was.
+        let mut words = settings(&cropped);
+        words.insert("PerspectiveScale".into(), "1140".into());
+        let (did, g) = lay(&words, true);
+        let unread = "its Transform sliders do not read";
+        assert_eq!(did, (carried.clone(), Transformed::Not(unread.into())));
+        assert_eq!((g.angle, g.vertical, g.horizontal), (0.0, 3.0, 0.0));
+        // An Upright that does not fit is named for it.
+        let mut words = settings(&cropped);
+        words.insert("UprightTransform_5".into(), "1.3,0,0,0,1,0,0,0,1".into());
+        let (did, g) = lay(&words, true);
+        let loose = "its Transform is no turn and tilts of ours";
+        assert_eq!(did, (carried, Transformed::Not(loose.into())));
+        assert_eq!((g.angle, g.vertical), (0.0, 3.0));
+        // A file that says no size carries neither, with a crop or
+        // with none.
+        let no_size = "its file says no size";
+        let (did, g) = lay(&settings(&cropped), false);
+        assert_eq!(
+            did,
+            (
+                Cropped::Not(no_size.into()),
+                Transformed::Not(no_size.into())
+            )
+        );
+        assert_eq!(g.vertical, 3.0);
+        assert_eq!(
+            lay(&settings(&cropped[3..]), false).0,
+            (Cropped::None, Transformed::Not(no_size.into()))
+        );
+        // Nor does a crop that does not read.
+        let mut words = settings(&cropped);
+        words.insert("CropAngle".into(), "nan".into());
+        let unread = "its crop does not read";
+        assert_eq!(
+            lay(&words, true).0,
+            (Cropped::Not(unread.into()), Transformed::Not(unread.into()))
+        );
+    }
+}
